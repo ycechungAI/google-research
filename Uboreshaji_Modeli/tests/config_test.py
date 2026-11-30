@@ -64,6 +64,21 @@ class GetBaseConfigTest(parameterized.TestCase):
           field_path="training.max_steps",
           expected=-1,
       ),
+      dict(
+          testcase_name="eval_coco_eval_impl",
+          field_path="eval.coco_eval_impl",
+          expected="fast",
+      ),
+      dict(
+          testcase_name="eval_nms_threshold",
+          field_path="eval.nms_threshold",
+          expected=None,
+      ),
+      dict(
+          testcase_name="eval_max_detection_thresholds",
+          field_path="eval.max_detection_thresholds",
+          expected=None,
+      ),
   )
   def test_default_value(self, field_path, expected):
     value = self.cfg
@@ -110,6 +125,16 @@ class DerivePathsTest(absltest.TestCase):
         cfg.dataset.dataset_path, "/base/ds/huggingface_dataset/v1/"
     )
     self.assertEqual(cfg.model_id, "/mbase/mname")
+
+  def test_vision_bagz_derives_bagz_path(self):
+    cfg = config.get_base_config()
+    cfg.task_modality = config.TaskModality.VISION
+    cfg.dataset.format = "bagz"
+    cfg.dataset.dataset_base = "/base"
+    cfg.dataset.dataset_uri = "ds"
+    cfg.dataset.dataset_version = "1.0.0"
+    config_utils.derive_paths(cfg)
+    self.assertEqual(cfg.dataset.dataset_path, "/base/ds/bagz/tfexample/1.0.0/")
 
   def test_audio_modality_preserves_explicit_model_id(self):
     cfg = config.get_base_config()

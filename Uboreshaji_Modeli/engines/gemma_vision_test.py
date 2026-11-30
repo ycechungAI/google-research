@@ -261,7 +261,7 @@ class GemmaEngineTest(parameterized.TestCase):
     mock_model_cls.assert_called_once_with(
         "fake-model-id",
         torch_dtype=mock.ANY,
-        attn_implementation="eager",
+        attn_implementation="sdpa",
         quantization_config=mock.ANY,
         device_map={"": 0},
     )
@@ -373,7 +373,9 @@ class GemmaEngineTest(parameterized.TestCase):
 
     with self.subTest(name="embeddings_resized"):
       mock_model.resize_token_embeddings.assert_called_once_with(
-          len(mock_processor.tokenizer), mean_resizing=False
+          len(mock_processor.tokenizer),
+          pad_to_multiple_of=64,
+          mean_resizing=False,
       )
 
   def test_freeze_vision_tower(self):
@@ -451,6 +453,7 @@ class GemmaEngineTest(parameterized.TestCase):
     mock_image = mock.create_autospec(Image.Image, instance=True)
     mock_image.convert.return_value = mock_image
     mock_image.size = (100, 100)
+    mock_processor.tokenizer.encode.return_value = [2]  # Turn marker.
     mock_processor.return_value = {
         "input_ids": torch.tensor([[1, 2, 3]]),
         "attention_mask": torch.tensor([[1, 1, 1]]),
@@ -493,6 +496,7 @@ class GemmaEngineTest(parameterized.TestCase):
     mock_image.size = (100, 100)
 
     # Mock processor to return image_position_ids (simulating Gemma 4 processor)
+    mock_processor.tokenizer.encode.return_value = [2]  # Turn marker.
     mock_processor.return_value = {
         "input_ids": torch.tensor([[1, 2, 3]]),
         "attention_mask": torch.tensor([[1, 1, 1]]),
@@ -683,6 +687,33 @@ class GemmaEngineTest(parameterized.TestCase):
 
     self.assertIsNotNone(processor.saved_path)
     self.assertIsInstance(transform, gemma_vision.GemmaVisionTransform)
+
+  @mock.patch.dict("os.environ", {"WORLD_SIZE": "8", "LOCAL_RANK": "3"})
+  @mock.patch("torch.cuda.is_available", return_value=True)
+  @mock.patch("transformers.AutoModelForImageTextToText.from_pretrained")
+  @mock.patch("transformers.AutoProcessor.from_pretrained")
+  def test_load_model_skips_device_map_under_fsdp(
+      self, mock_processor_class, mock_model_class, unused_mock_cuda
+  ):
+    mock_model = mock.create_autospec(torch.nn.Module, instance=True)
+    mock_model.config = mock.Mock()
+    mock_model_class.return_value = mock_model
+    mock_processor = mock.create_autospec(
+        transformers.ProcessorMixin, instance=True
+    )
+    mock_processor.tokenizer = mock.create_autospec(
+        transformers.PreTrainedTokenizer, instance=True
+    )
+    mock_processor_class.return_value = mock_processor
+    self.engine.load_model_and_processor(
+        model_id="dummy_model_id",
+        device=torch.device("cpu"),
+        cfg=ml_collections.ConfigDict({
+            "training": {"use_lora": False, "fsdp": True},
+            "detection_format": "json",
+        }),
+    )
+    self.assertNotIn("device_map", mock_model_class.call_args.kwargs)
 
 
 if __name__ == "__main__":

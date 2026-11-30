@@ -29,18 +29,37 @@
 
 """Tests for DetectionTrainer strategy device propagation."""
 
+import json
 import unittest
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from etils import epath
 import ml_collections
 import torch
 import transformers
 
+from Uboreshaji_Modeli.common import metrics
 from Uboreshaji_Modeli.common import trainer
 from Uboreshaji_Modeli.engines import base as engines_base
 from Uboreshaji_Modeli.google.research import lumascope_visualizer
 from Uboreshaji_Modeli.trainers import detection
+
+
+def _write_test_example_stats(temp_dir):
+  temp_dir.create_file(
+      "dataset_stats.json",
+      content=json.dumps({
+          "formats": {
+              "coco": {
+                  "splits": {
+                      "TOTAL": {"max_annotations_per_image": 566},
+                  }
+              }
+          }
+      }),
+  )
+  return temp_dir.full_path
 
 
 class FakeCriterion(torch.nn.Module):
@@ -62,6 +81,18 @@ class FakeModelEngine(engines_base.ModelEngine):
 
   def get_criterion(self, num_classes, cfg, device, **kwargs):
     return FakeCriterion(), {}
+
+
+class RecordingModelEngine(FakeModelEngine):
+  """FakeModelEngine that records get_transform_fn keyword arguments."""
+
+  def __init__(self):
+    super().__init__()
+    self.transform_kwargs = []
+
+  def get_transform_fn(self, *args, **kwargs):
+    self.transform_kwargs.append(kwargs)
+    return super().get_transform_fn(*args, **kwargs)
 
 
 class FakeCategoryFeature:
@@ -92,6 +123,24 @@ class MockTpuDevice:
 
 class MockCudaDevice:
   type = "cuda"
+
+
+class SelectTargetCategoriesTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("exact", ["background", "leaf"], ["background"], ["leaf"]),
+      (
+          "case_and_padding",
+          ["Background", "plot row ", "leaf", "Stem"],
+          ["background", " Plot Row", "discard"],
+          ["leaf", "Stem"],
+      ),
+      ("nothing_excluded", ["leaf", "stem"], [], ["leaf", "stem"]),
+  )
+  def test_select_target_categories(self, names, exclude, expected):
+    self.assertEqual(
+        detection._select_target_categories(names, exclude), expected
+    )
 
 
 class DetectionTrainerTest(parameterized.TestCase):
@@ -193,6 +242,269 @@ class DetectionTrainerTest(parameterized.TestCase):
         captured_kwargs.get("dataloader_pin_memory"), expected_pin_memory
     )
     self.mock_viz_loop.assert_called_once()
+
+  def test_excluded_classes_are_dropped_from_queries_and_targets(self):
+    self.mock_dataset = {
+        "train": FakeDatasetSplit(["Background", "leaf", "plot row ", "stem"]),
+        "validation": FakeDatasetSplit(
+            ["Background", "leaf", "plot row ", "stem"]
+        ),
+    }
+    self.cfg.dataset.exclude_classes = ["background", "Plot Row"]
+    engine = RecordingModelEngine()
+    self.enter_context(
+        unittest.mock.patch.object(
+            transformers, "Seq2SeqTrainingArguments", autospec=True
+        )
+    )
+    mock_trainer_instance = unittest.mock.create_autospec(
+        trainer.CustomTrainer, instance=True
+    )
+    mock_trainer_instance.state = transformers.TrainerState()
+    mock_trainer_instance.evaluate.return_value = {"eval_loss": 0.3}
+    self.enter_context(
+        unittest.mock.patch.object(
+            trainer,
+            "CustomTrainer",
+            autospec=True,
+            return_value=mock_trainer_instance,
+        )
+    )
+
+    detection.DetectionTrainer().train(
+        engine=engine,
+        dataset=self.mock_dataset,
+        cfg=self.cfg,
+        device=torch.device("cpu"),
+        model=torch.nn.Module(),
+        processor=object(),
+        output_path=self.create_tempdir().full_path,
+    )
+
+    self.assertNotEmpty(engine.transform_kwargs)
+    for kwargs in engine.transform_kwargs:
+      self.assertEqual(kwargs["text_inputs"], ["leaf", "stem"])
+      self.assertEqual(kwargs["model_label2id"], {"leaf": 0, "stem": 1})
+
+  @parameterized.named_parameters(
+      ("default_fast", None, "fast"),
+      ("explicit_reference", "reference", "reference"),
+  )
+  def test_coco_eval_impl_forwarded_to_compute_metrics_fn(
+      self, configured_impl, expected_impl
+  ):
+    if configured_impl is not None:
+      self.cfg.eval.coco_eval_impl = configured_impl
+    self.enter_context(
+        unittest.mock.patch.object(
+            transformers, "Seq2SeqTrainingArguments", autospec=True
+        )
+    )
+    mock_trainer_instance = unittest.mock.create_autospec(
+        trainer.CustomTrainer, instance=True
+    )
+    mock_trainer_instance.state = transformers.TrainerState()
+    mock_trainer_instance.evaluate.return_value = {"eval_loss": 0.3}
+    self.enter_context(
+        unittest.mock.patch.object(
+            trainer,
+            "CustomTrainer",
+            autospec=True,
+            return_value=mock_trainer_instance,
+        )
+    )
+    mock_create_metrics = self.enter_context(
+        unittest.mock.patch.object(
+            metrics, "create_compute_metrics_fn", autospec=True
+        )
+    )
+
+    detection.DetectionTrainer().train(
+        engine=FakeModelEngine(),
+        dataset=self.mock_dataset,
+        cfg=self.cfg,
+        device=torch.device("cpu"),
+        model=torch.nn.Module(),
+        processor=object(),
+        output_path=self.create_tempdir().full_path,
+    )
+
+    mock_create_metrics.assert_called_once()
+    self.assertEqual(
+        mock_create_metrics.call_args.kwargs["coco_eval_impl"], expected_impl
+    )
+
+  @parameterized.named_parameters(
+      ("default_none", None, None),
+      ("explicit_nms", 0.5, 0.5),
+  )
+  def test_nms_threshold_forwarded_to_compute_metrics_fn(
+      self, configured_nms, expected_nms
+  ):
+    if configured_nms is not None:
+      self.cfg.eval.nms_threshold = configured_nms
+    self.enter_context(
+        unittest.mock.patch.object(
+            transformers, "Seq2SeqTrainingArguments", autospec=True
+        )
+    )
+    mock_trainer_instance = unittest.mock.create_autospec(
+        trainer.CustomTrainer, instance=True
+    )
+    mock_trainer_instance.state = transformers.TrainerState()
+    mock_trainer_instance.evaluate.return_value = {"eval_loss": 0.3}
+    self.enter_context(
+        unittest.mock.patch.object(
+            trainer,
+            "CustomTrainer",
+            autospec=True,
+            return_value=mock_trainer_instance,
+        )
+    )
+    mock_create_metrics = self.enter_context(
+        unittest.mock.patch.object(
+            metrics, "create_compute_metrics_fn", autospec=True
+        )
+    )
+
+    detection.DetectionTrainer().train(
+        engine=FakeModelEngine(),
+        dataset=self.mock_dataset,
+        cfg=self.cfg,
+        device=torch.device("cpu"),
+        model=torch.nn.Module(),
+        processor=object(),
+        output_path=self.create_tempdir().full_path,
+    )
+
+    mock_create_metrics.assert_called_once()
+    self.assertEqual(
+        mock_create_metrics.call_args.kwargs["nms_threshold"], expected_nms
+    )
+
+  def test_train_forwards_derived_max_detection_thresholds(self):
+    self.cfg.dataset.dataset_path = _write_test_example_stats(
+        self.create_tempdir()
+    )
+    self.cfg.eval.max_detection_thresholds = None
+    self.enter_context(
+        unittest.mock.patch.object(
+            transformers, "Seq2SeqTrainingArguments", autospec=True
+        )
+    )
+    mock_trainer_instance = unittest.mock.Mock()
+    mock_trainer_instance.state = unittest.mock.Mock()
+    mock_trainer_instance.state.log_history = []
+    mock_trainer_instance.evaluate.return_value = {"eval_loss": 0.3}
+    self.enter_context(
+        unittest.mock.patch.object(
+            trainer,
+            "CustomTrainer",
+            autospec=True,
+            return_value=mock_trainer_instance,
+        )
+    )
+    mock_create_metrics = self.enter_context(
+        unittest.mock.patch.object(
+            detection.metrics, "create_compute_metrics_fn", autospec=True
+        )
+    )
+
+    detection.DetectionTrainer().train(
+        engine=FakeModelEngine(),
+        dataset=self.mock_dataset,
+        cfg=self.cfg,
+        device=torch.device("cpu"),
+        model=torch.nn.Module(),
+        processor=object(),
+        output_path=self.create_tempdir().full_path,
+    )
+
+    self.assertEqual(
+        mock_create_metrics.call_args.kwargs["max_detection_thresholds"],
+        [10, 100, 600],
+    )
+
+  def _train_with_mocks(self, cfg, *, output_path=None):
+    """Runs DetectionTrainer.train; returns (args kwargs, trainer)."""
+    mock_args_class = self.enter_context(
+        unittest.mock.patch.object(
+            transformers, "Seq2SeqTrainingArguments", autospec=True
+        )
+    )
+    mock_trainer_instance = unittest.mock.create_autospec(
+        trainer.CustomTrainer, instance=True
+    )
+    mock_trainer_instance.state = transformers.TrainerState()
+    mock_trainer_instance.evaluate.return_value = {"eval_loss": 0.3}
+    self.enter_context(
+        unittest.mock.patch.object(
+            trainer,
+            "CustomTrainer",
+            autospec=True,
+            return_value=mock_trainer_instance,
+        )
+    )
+    detection.DetectionTrainer().train(
+        engine=FakeModelEngine(),
+        dataset=self.mock_dataset,
+        cfg=cfg,
+        device=torch.device("cpu"),
+        model=torch.nn.Module(),
+        processor=object(),
+        output_path=str(output_path or self.create_tempdir().full_path),
+    )
+    return mock_args_class.call_args.kwargs, mock_trainer_instance
+
+  def test_auto_resume_skips_incomplete_checkpoint(self):
+    output_path = epath.Path(self.create_tempdir().full_path)
+    run_dir = output_path / "run_fixed"
+    for step, complete in ((5, True), (9, False)):
+      ckpt = run_dir / f"checkpoint-{step}"
+      ckpt.mkdir(parents=True)
+      (ckpt / "config.json").write_text("{}")
+      (ckpt / "trainer_state.json").write_text("{}")
+      if complete:
+        (ckpt / "model.safetensors").write_text("weights")
+    self.cfg.run_timestamp = "fixed"
+    self.cfg.eval.run_eval_only = False
+    self.cfg.training.resume_from_checkpoint = "auto"
+
+    _, mock_trainer_instance = self._train_with_mocks(
+        self.cfg, output_path=output_path
+    )
+
+    mock_trainer_instance.train.assert_called_once_with(
+        resume_from_checkpoint=str(run_dir / "checkpoint-5")
+    )
+
+
+class MaxDetectionThresholdsTest(absltest.TestCase):
+
+  def _cfg(self, dataset_path, max_detection_thresholds=None):
+    return ml_collections.ConfigDict({
+        "dataset": {"dataset_path": dataset_path},
+        "eval": {"max_detection_thresholds": max_detection_thresholds},
+    })
+
+  def test_explicit_thresholds_win(self):
+    cfg = self._cfg(
+        _write_test_example_stats(self.create_tempdir()), [100, 500, 2500]
+    )
+    self.assertEqual(
+        detection._resolve_max_detection_thresholds(cfg), [100, 500, 2500]
+    )
+
+  def test_derives_from_dataset_stats(self):
+    cfg = self._cfg(_write_test_example_stats(self.create_tempdir()))
+    self.assertEqual(
+        detection._resolve_max_detection_thresholds(cfg), [10, 100, 600]
+    )
+
+  def test_returns_none_without_stats(self):
+    unknown_dir = self.create_tempdir().mkdir("unknown_dataset")
+    cfg = self._cfg(unknown_dir.full_path)
+    self.assertIsNone(detection._resolve_max_detection_thresholds(cfg))
 
 
 if __name__ == "__main__":

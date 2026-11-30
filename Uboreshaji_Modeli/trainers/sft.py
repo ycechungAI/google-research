@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import pathlib
+import sys
 from typing import Any
 
 from absl import logging
@@ -222,6 +223,26 @@ class GemmaSFTTrainerStrategy(trainers_base.TrainerStrategy):
       )
       if optim is not None:
         sft_config_args["optim"] = optim
+      if (
+          cfg.training.get("fsdp")
+          and dist.is_initialized()
+          and dist.get_world_size() > 1
+      ):
+        present_cls = {type(m).__name__ for m in model.modules()}
+        if no_split := getattr(model, "_no_split_modules", None):
+          setattr(
+              model,
+              "_no_split_modules",
+              [c for c in no_split if c in present_cls],
+          )
+        sft_config_args["fsdp"] = cfg.training.fsdp
+        fsdp_cfg = cfg.training.get("fsdp_config")
+        if fsdp_cfg is not None:
+          sft_config_args["fsdp_config"] = (
+              fsdp_cfg.to_dict()
+              if hasattr(fsdp_cfg, "to_dict")
+              else dict(fsdp_cfg)
+          )
       run_eval = is_bagz and cfg.dataset.get("eval_num_records")
       if is_bagz:
         # The stream resumes itself; stop TRL peeking at the first batch.
@@ -246,7 +267,12 @@ class GemmaSFTTrainerStrategy(trainers_base.TrainerStrategy):
           cfg, processor=processor, pad_token_id=pad_token_id
       )
       eval_dataset = None
+      decode_fn = None
       if is_bagz:
+        decode_fn = bagz_data.get_task_decoder(cfg)
+        preprocess_fn = engine.get_preprocess_fn(
+            processor, cfg=cfg, is_train=True
+        )
         start_step = 0
         if resume_from_checkpoint:
           start_step = int(
@@ -263,6 +289,8 @@ class GemmaSFTTrainerStrategy(trainers_base.TrainerStrategy):
             start_step=start_step,
             rank=rank,
             world_size=world_size,
+            decode_fn=decode_fn,
+            preprocess_fn=preprocess_fn,
         )
         callbacks.append(train_dataset)
       if run_eval:
@@ -274,6 +302,10 @@ class GemmaSFTTrainerStrategy(trainers_base.TrainerStrategy):
             batch_size=cfg.eval.eval_batch_size,
             rank=rank,
             world_size=world_size,
+            decode_fn=decode_fn,
+            preprocess_fn=engine.get_preprocess_fn(
+                processor, cfg=cfg, is_train=False
+            ),
         )
 
       is_ctc = hasattr(engine, "is_ctc") and engine.is_ctc
@@ -342,4 +374,5 @@ class GemmaSFTTrainerStrategy(trainers_base.TrainerStrategy):
 
 
     finally:
-      distributed_training.cleanup_distributed()
+      if sys.exc_info()[0] is None:
+        distributed_training.cleanup_distributed()

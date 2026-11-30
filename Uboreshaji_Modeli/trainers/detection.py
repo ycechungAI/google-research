@@ -15,7 +15,7 @@
 
 """Trainer strategy for object detection models."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 import datetime
 import json
 import os
@@ -30,6 +30,7 @@ import torch  # pylint: disable=unused-import
 import torch.distributed as dist
 import transformers
 
+from Uboreshaji_Modeli.common import checkpoint_utils
 from Uboreshaji_Modeli.common import metrics
 from Uboreshaji_Modeli.common import trainer
 from Uboreshaji_Modeli.engines import base
@@ -38,6 +39,30 @@ from Uboreshaji_Modeli.engines import base
 def _is_global_master() -> bool:
   """Returns True if the current process is the global master (rank 0)."""
   return not dist.is_initialized() or dist.get_rank() == 0
+
+
+def _resolve_max_detection_thresholds(
+    cfg: ml_collections.ConfigDict,
+) -> Sequence[int] | None:
+  """Returns configured COCO maxDets, or thresholds from dataset_stats.json."""
+  configured = cfg.eval.get("max_detection_thresholds")
+  if configured is not None:
+    return configured
+  derived = metrics.thresholds_from_dataset_stats(
+      cfg.dataset.get("dataset_path")
+  )
+  if derived is not None:
+    logging.info(
+        "eval.max_detection_thresholds=%s derived from dataset_stats.json.",
+        derived,
+    )
+  else:
+    logging.info(
+        "No dataset_stats.json with COCO stats found; using default"
+        " eval.max_detection_thresholds=%s.",
+        metrics.DEFAULT_MAX_DETECTION_THRESHOLDS,
+    )
+  return derived
 
 
 # TODO: b/564444176 - Consider alternatives for this function.
@@ -51,6 +76,26 @@ def _get_warmup_steps(cfg: ml_collections.ConfigDict) -> int:
   max_steps = cfg.training.get("max_steps", -1)
   total_steps = max_steps if max_steps > 0 else 1000
   return int(warmup_ratio * total_steps)
+
+
+def _select_target_categories(
+    category_names: Sequence[str], exclude_classes: Iterable[str]
+) -> Sequence[str]:
+  """Returns dataset categories in order, excluding `exclude_classes`.
+
+  Matching ignores case and surrounding whitespace.
+
+  Args:
+    category_names: Dataset category names, indexed by dataset id.
+    exclude_classes: Category names to drop.
+
+  Returns:
+    Kept category names in dataset order.
+  """
+  excluded = {name.strip().lower() for name in exclude_classes}
+  return [
+      name for name in category_names if name.strip().lower() not in excluded
+  ]
 
 
 class DetectionTrainer(trainers_base.TrainerStrategy):
@@ -161,17 +206,21 @@ class DetectionTrainer(trainers_base.TrainerStrategy):
     )
 
     compute_metrics_fn = metrics.create_compute_metrics_fn(
-        resize_to=cfg.dataset.image_size, score_threshold=0.0
+        resize_to=cfg.dataset.image_size,
+        score_threshold=0.0,
+        max_detection_thresholds=_resolve_max_detection_thresholds(cfg),
+        nms_threshold=cfg.eval.get("nms_threshold"),
+        coco_eval_impl=cfg.eval.get(
+            "coco_eval_impl", metrics.DEFAULT_COCO_EVAL_IMPL
+        ),
     )
 
     label_by_dataset_id = train_dataset.features["objects"][
         "category"
     ].feature.names
-    categories_to_exclude = set(cfg.dataset.get("exclude_classes", []))
-    valid_categories = [
-        name for name in label_by_dataset_id
-        if name not in categories_to_exclude
-    ]
+    valid_categories = _select_target_categories(
+        label_by_dataset_id, cfg.dataset.get("exclude_classes", [])
+    )
     num_classes = len(valid_categories)
 
     id_by_model_label = {name: i for i, name in enumerate(valid_categories)}
@@ -238,8 +287,12 @@ class DetectionTrainer(trainers_base.TrainerStrategy):
         resume_setting = cfg.training.get("resume_from_checkpoint", "auto")
         resume_setting_str = str(resume_setting).lower()
         if resume_setting_str == "auto" or resume_setting_str == "true":
-          existing_checkpoints = list(resolved_output_path.glob("checkpoint-*"))
-          resume_from_checkpoint = True if existing_checkpoints else False
+          # Skips checkpoints left incomplete by a preempted save.
+          resume_from_checkpoint = (
+              checkpoint_utils.find_latest_valid_checkpoint(
+                  resolved_output_path
+              )
+          )
         elif isinstance(resume_setting, str) and resume_setting not in (
             "auto",
             "false",
