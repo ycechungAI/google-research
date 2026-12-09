@@ -161,6 +161,32 @@ Configured via `cfg.training.use_lora = True`:
     checkpoints.
 
 
+### 💎 OWLv2 Evaluation and Training Switches
+
+*   `eval.coco_eval_impl` (default `"fast"`): `"fast"` uses a vectorized
+    COCOeval `evaluateImg`; `"reference"` uses pycocotools. Results are
+    identical.
+*   `eval.nms_threshold` (default `None`): IoU threshold of class-aware NMS
+    applied to predictions before mAP. `None` disables NMS.
+*   `eval.max_detection_thresholds` (default `None`): COCO maxDets. `None`
+    derives them from `max_annotations_per_image` in the `dataset_stats.json`
+    in or up to two levels above `dataset.dataset_path`, and otherwise uses
+    `[10, 100, 1000]`.
+*   `dataset.image_size` (default `None`, previously `840`): training crop and
+    evaluation resize resolution in pixels. `None` uses the model processor's
+    native input size (e.g. `960` for OWLv2 Base, `1008` for OWLv2 Large).
+*   `dataset.keep_in_memory` (default `False`): loads saved datasets into RAM.
+*   `augmentation.crop_geometry` (default `"legacy"`): random crop geometry for
+    non-square images. Use `"pad_then_square_crop"` to match square zero-padded
+    processors (e.g. OWLv2) without stretching boxes.
+*   `training.tf32` (default `None`): enables or disables TF32 matmuls; `None`
+    keeps the backend default.
+
+Both `dataset.image_size` (formerly `840`) and `eval.max_detection_thresholds`
+now default to dataset/model-aware values; to reproduce earlier baseline runs,
+pin `dataset.image_size = 840` (and explicit `eval.max_detection_thresholds`).
+
+
 --------------------------------------------------------------------------------
 
 ## 5. TPU Execution (PyTorch/XLA Integration)

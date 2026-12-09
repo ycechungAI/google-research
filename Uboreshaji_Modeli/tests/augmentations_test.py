@@ -13,13 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Smoke test for augmentation pipeline."""
+"""Tests for the detection-aware augmentation pipeline."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import ml_collections
 import numpy as np
 import torch
+from torchvision import tv_tensors
 from torchvision.transforms import v2
+import transformers
 
 from Uboreshaji_Modeli.common import augmentations
 
@@ -40,20 +43,31 @@ def _make_test_cfg(enabled=True, crop=False):
   cfg.augmentation.random_crop_enabled = crop
   cfg.augmentation.random_crop_p = 0.5
   cfg.augmentation.random_crop_scale = (0.5, 1.0)
-  cfg.dataset = ml_collections.ConfigDict()
-  cfg.dataset.image_size = 960
   return cfg
 
 
-class AugmentationTest(absltest.TestCase):
+def _random_resized_crops(pipeline):
+  """Returns the RandomResizedCrops wrapped in RandomApply in `pipeline`."""
+  crops = []
+  for transform in pipeline.transforms:
+    if isinstance(transform, v2.RandomApply):
+      crops.extend(
+          sub
+          for sub in transform.transforms
+          if isinstance(sub, v2.RandomResizedCrop)
+      )
+  return crops
+
+
+class AugmentationTest(parameterized.TestCase):
 
   def test_disabled_returns_none(self):
     cfg = _make_test_cfg(enabled=False)
-    self.assertIsNone(augmentations.get_train_augmentation(cfg))
+    self.assertIsNone(augmentations.get_train_augmentation(cfg, image_size=960))
 
   def test_flip_mirrors_boxes(self):
     cfg = _make_test_cfg()
-    aug = augmentations.get_train_augmentation(cfg)
+    aug = augmentations.get_train_augmentation(cfg, image_size=960)
     self.assertIsNotNone(aug)
     image = np.zeros((500, 800, 3), dtype=np.uint8)
     bboxes = [[10, 20, 100, 50]]
@@ -90,7 +104,7 @@ class AugmentationTest(absltest.TestCase):
 
   def test_full_pipeline_preserves_box_count(self):
     cfg = _make_test_cfg(crop=False)
-    aug = augmentations.get_train_augmentation(cfg)
+    aug = augmentations.get_train_augmentation(cfg, image_size=960)
     image = np.zeros((500, 800, 3), dtype=np.uint8)
     bboxes = [[10, 20, 100, 50], [200, 300, 80, 60], [400, 100, 120, 90]]
     cats = [0, 1, 0]
@@ -107,7 +121,7 @@ class AugmentationTest(absltest.TestCase):
 
   def test_apply_augmentation_return_types(self):
     cfg = _make_test_cfg(crop=False)
-    aug = augmentations.get_train_augmentation(cfg)
+    aug = augmentations.get_train_augmentation(cfg, image_size=960)
     image = np.zeros((800, 800, 3), dtype=np.uint8)
     bboxes = [[10, 20, 100, 50]]
     cats = [0]
@@ -119,8 +133,31 @@ class AugmentationTest(absltest.TestCase):
     self.assertIsInstance(out_boxes, list)
     self.assertIsInstance(out_cats, list)
 
+  def test_empty_boxes_through_full_pipeline(self):
+    cfg = _make_test_cfg(crop=True)
+    cfg.augmentation.rotate90_p = 1.0
+    cfg.augmentation.random_crop_p = 1.0
+    aug = augmentations.get_train_augmentation(cfg, image_size=960)
+    image = np.zeros((481, 640, 3), dtype=np.uint8)
 
-class RandomRotate90Test(absltest.TestCase):
+    for seed in range(10):
+      with self.subTest(seed=seed):
+        torch.manual_seed(seed)
+        _, out_boxes, out_cats = augmentations.apply_augmentation(
+            aug, image, [], []
+        )
+        self.assertEmpty(out_boxes)
+        self.assertEmpty(out_cats)
+
+  def test_get_train_augmentation_uses_image_size(self):
+    cfg = _make_test_cfg(crop=True)
+    aug = augmentations.get_train_augmentation(cfg, image_size=1008)
+    crops = _random_resized_crops(aug)
+    self.assertLen(crops, 1)
+    self.assertEqual(tuple(crops[0].size), (1008, 1008))
+
+
+class RandomRotate90Test(parameterized.TestCase):
 
   def test_zero_probability_returns_identical(self):
     transform = augmentations.RandomRotate90(p=0.0)
@@ -151,6 +188,111 @@ class RandomRotate90Test(absltest.TestCase):
     inpt = torch.rand(3, 100, 100)
     res = transform.transform(inpt, {"angle": 90})
     self.assertIsNot(res, inpt)
+
+  @parameterized.named_parameters(
+      ("rot90", 90, (3, 481, 640), (3, 640, 481)),
+      ("rot180", 180, (3, 481, 640), (3, 481, 640)),
+      ("rot270", 270, (3, 481, 640), (3, 640, 481)),
+  )
+  def test_image_shape_after_rotation(self, angle, in_shape, expected_shape):
+    transform = augmentations.RandomRotate90()
+
+    res = transform.transform(torch.rand(*in_shape), {"angle": angle})
+
+    self.assertEqual(res.shape, torch.Size(expected_shape))
+
+  @parameterized.named_parameters(
+      # (testcase_name, angle, expected XYWH) for an XYWH box [10, 20, 50, 60]
+      # on a 481 x 640 (H x W) canvas, rotated counter-clockwise with expand.
+      ("rot90", 90, [20, 580, 60, 50]),
+      ("rot180", 180, [580, 401, 50, 60]),
+      ("rot270", 270, [401, 10, 60, 50]),
+  )
+  def test_boxes_and_canvas_follow_rotation(self, angle, expected_box):
+    transform = augmentations.RandomRotate90()
+    height, width = 481, 640
+    image = tv_tensors.Image(torch.rand(3, height, width))
+    boxes = tv_tensors.BoundingBoxes(
+        torch.tensor([[10.0, 20.0, 50.0, 60.0]]),
+        format=tv_tensors.BoundingBoxFormat.XYWH,
+        canvas_size=(height, width),
+    )
+
+    out_image = transform.transform(image, {"angle": angle})
+    out_boxes = transform.transform(boxes, {"angle": angle})
+
+    self.assertEqual(tuple(out_image.shape[-2:]), tuple(out_boxes.canvas_size))
+    np.testing.assert_allclose(out_boxes[0].tolist(), expected_box, atol=1.0)
+
+  def test_empty_boxes_rotation(self):
+    transform = augmentations.RandomRotate90()
+    boxes = tv_tensors.BoundingBoxes(
+        torch.empty((0, 4), dtype=torch.float32),
+        format=tv_tensors.BoundingBoxFormat.XYWH,
+        canvas_size=(481, 640),
+    )
+
+    out = transform.transform(boxes, {"angle": 90})
+
+    self.assertEqual(out.shape[0], 0)
+    self.assertEqual(tuple(out.canvas_size), (640, 481))
+
+  @parameterized.named_parameters(
+      ("square_640", 640, 640),
+      ("portrait_481x640", 481, 640),
+      ("landscape_640x481", 640, 481),
+      ("wide_300x1024", 300, 1024),
+  )
+  def test_rotate_then_crop_pipeline(self, height, width):
+    pipeline = v2.Compose([
+        augmentations.RandomRotate90(p=1.0),
+        v2.RandomResizedCrop(size=(640, 640), scale=(0.5, 1.0)),
+    ])
+    inputs = {
+        "image": tv_tensors.Image(torch.rand(3, height, width)),
+        "boxes": tv_tensors.BoundingBoxes(
+            torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+            format=tv_tensors.BoundingBoxFormat.XYWH,
+            canvas_size=(height, width),
+        ),
+        "labels": torch.tensor([1]),
+    }
+
+    for seed in range(20):
+      with self.subTest(seed=seed):
+        torch.manual_seed(seed)
+        out = pipeline(inputs)
+        self.assertEqual(tuple(out["image"].shape[-2:]), (640, 640))
+        self.assertEqual(tuple(out["boxes"].canvas_size), (640, 640))
+
+  @parameterized.named_parameters(
+      ("square_640", 640, 640),
+      ("portrait_481x640", 481, 640),
+      ("landscape_640x481", 640, 481),
+  )
+  def test_apply_augmentation_with_rotation_and_crop(self, height, width):
+    cfg = _make_test_cfg(crop=True)
+    cfg.augmentation.rotate90_p = 1.0
+    cfg.augmentation.random_crop_p = 1.0
+    cfg.augmentation.random_crop_scale = (0.75, 1.0)
+    aug = augmentations.get_train_augmentation(cfg, image_size=960)
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    bboxes = [[width / 2 - 40.0, height / 2 - 40.0, 80.0, 80.0]]
+
+    for seed in range(20):
+      with self.subTest(seed=seed):
+        torch.manual_seed(seed)
+        out_img, out_boxes, out_cats = augmentations.apply_augmentation(
+            aug, image, bboxes, [1]
+        )
+        self.assertEqual(out_img.shape, (960, 960, 3))
+        self.assertEqual(out_cats, [1])
+        self.assertLen(out_boxes, 1)
+        x, y, box_w, box_h = out_boxes[0]
+        self.assertGreaterEqual(x, 0.0)
+        self.assertGreaterEqual(y, 0.0)
+        self.assertLessEqual(x + box_w, 960.0 + 1e-3)
+        self.assertLessEqual(y + box_h, 960.0 + 1e-3)
 
 
 class RandomGaussianBlurTest(absltest.TestCase):
@@ -184,6 +326,178 @@ class RandomGaussianBlurTest(absltest.TestCase):
     inpt = torch.rand(3, 100, 100)
     res = transform.transform(inpt, {"kernel_size": 3})
     self.assertIsNot(res, inpt)
+
+
+# Larger than every test image: the visibility filter compares box areas
+# before and after resizing, so downscaling would drop small boxes.
+_CROP_SIZE = 512
+
+
+def _crop_only_cfg(geometry=None):
+  """Config whose pipeline is only the random crop, always applied."""
+  cfg = _make_test_cfg(crop=True)
+  cfg.augmentation.horizontal_flip_p = 0.0
+  cfg.augmentation.vertical_flip_p = 0.0
+  cfg.augmentation.rotate90_p = 0.0
+  cfg.augmentation.color_jitter_p = 0.0
+  cfg.augmentation.gaussian_blur_p = 0.0
+  cfg.augmentation.random_crop_p = 1.0
+  cfg.augmentation.random_crop_scale = (0.75, 1.0)
+  if geometry is not None:
+    cfg.augmentation.crop_geometry = geometry
+  return cfg
+
+
+def _image(height, width):
+  return np.random.RandomState(0).randint(
+      0, 255, (height, width, 3), dtype=np.uint8
+  )
+
+
+class CropGeometryTest(parameterized.TestCase):
+
+  @parameterized.parameters(None, "legacy")
+  def test_legacy_matches_previous_crop(self, geometry):
+    image = _image(300, 400)
+    boxes = [[150.0, 100.0, 60.0, 40.0]]
+    previous = v2.Compose([
+        v2.RandomHorizontalFlip(p=0.0),
+        v2.RandomVerticalFlip(p=0.0),
+        augmentations.RandomRotate90(p=0.0),
+        v2.RandomApply([v2.ColorJitter(0.2, 0.25, 0.25, 0.05)], p=0.0),
+        augmentations.RandomGaussianBlur(kernel_sizes=[3, 5, 7], p=0.0),
+        v2.RandomResizedCrop(
+            size=(_CROP_SIZE, _CROP_SIZE),
+            scale=(0.75, 1.0),
+            ratio=(0.75, 1.333),
+        ),
+    ])
+    current = augmentations.get_train_augmentation(
+        _crop_only_cfg(geometry), image_size=_CROP_SIZE
+    )
+    for seed in range(5):
+      torch.manual_seed(seed)
+      want = augmentations._apply_augmentation_once(previous, image, boxes, [1])
+      torch.manual_seed(seed)
+      got = augmentations._apply_augmentation_once(current, image, boxes, [1])
+      np.testing.assert_array_equal(got[0], want[0])
+      self.assertEqual(got[1], want[1])
+      self.assertEqual(got[2], want[2])
+
+  @parameterized.parameters((300, 400), (270, 480), (400, 300))
+  def test_pad_then_square_crop_does_not_stretch_boxes(self, height, width):
+    image = _image(height, width)
+    # A square box at the image center; every crop covers it fully.
+    box = [width / 2 - 20.0, height / 2 - 20.0, 40.0, 40.0]
+    aug = augmentations.get_train_augmentation(
+        _crop_only_cfg("pad_then_square_crop"), image_size=_CROP_SIZE
+    )
+    for seed in range(10):
+      torch.manual_seed(seed)
+      out_image, out_boxes, _ = augmentations._apply_augmentation_once(
+          aug, image, [box], [1]
+      )
+      self.assertEqual(out_image.shape[:2], (_CROP_SIZE, _CROP_SIZE))
+      self.assertLen(out_boxes, 1)
+      _, _, box_w, box_h = out_boxes[0]
+      self.assertAlmostEqual(box_w / box_h, 1.0, delta=0.03)
+
+  @parameterized.parameters((300, 400), (270, 480), (400, 300))
+  def test_boxes_stay_in_bounds(self, height, width):
+    image = _image(height, width)
+    boxes = [
+        [0.0, 0.0, 50.0, 30.0],
+        [width - 60.0, height - 40.0, 60.0, 40.0],
+        [width / 3, height / 3, 80.0, 50.0],
+    ]
+    aug = augmentations.get_train_augmentation(
+        _crop_only_cfg("pad_then_square_crop"), image_size=_CROP_SIZE
+    )
+    for seed in range(10):
+      torch.manual_seed(seed)
+      out_image, out_boxes, out_labels = augmentations._apply_augmentation_once(
+          aug, image, boxes, [1, 2, 3]
+      )
+      out_h, out_w = out_image.shape[:2]
+      self.assertLen(out_labels, len(out_boxes))
+      for x, y, box_w, box_h in out_boxes:
+        self.assertGreaterEqual(x, 0.0)
+        self.assertGreaterEqual(y, 0.0)
+        self.assertGreater(box_w, 0.0)
+        self.assertGreater(box_h, 0.0)
+        self.assertLessEqual(x + box_w, out_w + 1e-3)
+        self.assertLessEqual(y + box_h, out_h + 1e-3)
+
+  def test_empty_boxes(self):
+    aug = augmentations.get_train_augmentation(
+        _crop_only_cfg("pad_then_square_crop"), image_size=_CROP_SIZE
+    )
+    out_image, out_boxes, out_labels = augmentations.apply_augmentation(
+        aug, _image(270, 480), [], []
+    )
+    self.assertEqual(max(out_image.shape[:2]), _CROP_SIZE)
+    self.assertEmpty(out_boxes)
+    self.assertEmpty(out_labels)
+
+  def test_pad_to_square_empty_boxes_updates_canvas_size(self):
+    image = tv_tensors.Image(torch.zeros((3, 270, 480), dtype=torch.uint8))
+    boxes = tv_tensors.BoundingBoxes(
+        torch.empty((0, 4), dtype=torch.float32),
+        format=tv_tensors.BoundingBoxFormat.XYWH,
+        canvas_size=(270, 480),
+    )
+    out = augmentations._PadToSquare()({"image": image, "boxes": boxes})
+    self.assertEqual(out["boxes"].shape[0], 0)
+    self.assertEqual(
+        tuple(out["boxes"].canvas_size), tuple(out["image"].shape[-2:])
+    )
+
+  def test_unknown_geometry_raises(self):
+    with self.assertRaisesRegex(ValueError, "crop_geometry"):
+      augmentations.get_train_augmentation(
+          _crop_only_cfg("stretch"), image_size=_CROP_SIZE
+      )
+
+  def test_pad_to_square_pads_bottom_right(self):
+    image = tv_tensors.Image(torch.full((3, 300, 400), 200, dtype=torch.uint8))
+    boxes = tv_tensors.BoundingBoxes(
+        torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+        format=tv_tensors.BoundingBoxFormat.XYWH,
+        canvas_size=(300, 400),
+    )
+    out = augmentations._PadToSquare()({"image": image, "boxes": boxes})
+    self.assertEqual(tuple(out["image"].shape), (3, 400, 400))
+    self.assertTrue(bool((out["image"][:, 300:, :] == 0).all()))
+    self.assertTrue(bool((out["image"][:, :300, :] == 200).all()))
+    self.assertEqual(out["boxes"].tolist(), [[10.0, 20.0, 30.0, 40.0]])
+    self.assertEqual(tuple(out["boxes"].canvas_size), (400, 400))
+
+  def test_pad_to_square_leaves_square_input_unchanged(self):
+    image = tv_tensors.Image(torch.full((3, 400, 400), 200, dtype=torch.uint8))
+    boxes = tv_tensors.BoundingBoxes(
+        torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+        format=tv_tensors.BoundingBoxFormat.XYWH,
+        canvas_size=(400, 400),
+    )
+    out = augmentations._PadToSquare()({"image": image, "boxes": boxes})
+    self.assertIs(out["image"], image)
+    self.assertIs(out["boxes"], boxes)
+
+
+class PadMatchesOwlv2ProcessorTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(testcase_name="landscape_300x400", height=300, width=400),
+      dict(testcase_name="portrait_400x300", height=400, width=300),
+      dict(testcase_name="wide_270x480", height=270, width=480),
+      dict(testcase_name="square_400x400", height=400, width=400),
+  )
+  def test_pad_to_square_matches_processor_pad(self, height, width):
+    pixels = torch.randint(0, 256, (3, height, width), dtype=torch.uint8)
+    padded = augmentations._PadToSquare()(tv_tensors.Image(pixels))
+    processor = transformers.Owlv2ImageProcessor()
+    expected = processor.pad([pixels.float() / 255.0], disable_grouping=True)[0]
+    torch.testing.assert_close(padded.float() / 255.0, expected)
 
 
 if __name__ == "__main__":

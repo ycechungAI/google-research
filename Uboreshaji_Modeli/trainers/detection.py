@@ -31,6 +31,7 @@ import torch.distributed as dist
 import transformers
 
 from Uboreshaji_Modeli.common import checkpoint_utils
+from Uboreshaji_Modeli.common import config_utils
 from Uboreshaji_Modeli.common import metrics
 from Uboreshaji_Modeli.common import trainer
 from Uboreshaji_Modeli.engines import base
@@ -203,10 +204,12 @@ class DetectionTrainer(trainers_base.TrainerStrategy):
         warmup_steps=_get_warmup_steps(cfg),
         max_grad_norm=cfg.training.max_grad_norm,
         max_steps=cfg.training.max_steps,
+        tf32=cfg.training.get("tf32"),
     )
 
+    resize_to = config_utils.resolve_image_size(cfg, processor)
     compute_metrics_fn = metrics.create_compute_metrics_fn(
-        resize_to=cfg.dataset.image_size,
+        resize_to=resize_to,
         score_threshold=0.0,
         max_detection_thresholds=_resolve_max_detection_thresholds(cfg),
         nms_threshold=cfg.eval.get("nms_threshold"),

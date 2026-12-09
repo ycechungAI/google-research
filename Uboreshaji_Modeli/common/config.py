@@ -93,6 +93,9 @@ def get_base_config():
   config.training.max_grad_norm = 1.0
   config.training.max_steps = -1
   config.training.resume_from_checkpoint = "auto"
+  # Enables (True) or disables (False) TF32 matmuls; None keeps the backend
+  # default. True requires an Ampere or newer GPU.
+  config.training.tf32 = None
 
   # Data settings
   config.dataset = ml_collections.ConfigDict()
@@ -102,8 +105,12 @@ def get_base_config():
   config.dataset.dataset_path = ""
   config.dataset.train_split = "train"
   config.dataset.eval_split = "valid"
-  config.dataset.image_size = 840
+  # None = the model processor's native image size (e.g. 1008 for Large, 960
+  # for Base).
+  config.dataset.image_size = None
   config.dataset.exclude_classes = []
+  # Load saved datasets into RAM instead of memory-mapping them.
+  config.dataset.keep_in_memory = False
 
   config.augmentation = ml_collections.ConfigDict()
   config.augmentation.enabled = True
@@ -119,6 +126,9 @@ def get_base_config():
   config.augmentation.random_crop_enabled = True
   config.augmentation.random_crop_p = 0.5
   config.augmentation.random_crop_scale = (0.6, 1.0)
+  # How the random crop treats non-square images: "legacy" stretches most crops
+  # to a square; "pad_then_square_crop" never stretches objects.
+  config.augmentation.crop_geometry = "legacy"
 
   config.eval = ml_collections.ConfigDict()
   config.eval.run_eval_only = False
